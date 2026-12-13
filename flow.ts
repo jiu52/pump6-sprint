@@ -1,43 +1,45 @@
-// Event-time feature tracking for one bonding curve. A feature row is
-// sampled after the last trade of a slot. Everything is a running count
-// over the replay: no stored addresses, no coin-specific rules.
+// Per-coin event-time state. A feature row is sampled once per active
+// slot, after that slot's last recorded trade. Only running aggregates
+// are kept; no addresses or mint identifiers are stored as rules.
 
-const HORIZONS = [6, 30, 140];
-const BLANK = { q: 0, volume: 0, n: 0, buyers: 0, sold: 0, active: 0, whales: 0 };
+const WINDOWS = [6, 30, 140];
+const ZERO = { q: 0, volume: 0, n: 0, buyers: 0, sold: 0, active: 0, whales: 0 };
 
-// Feature order consumed by the regression forest in forest.json.
 export const names = [
   'depth', 'age', 'gap', 'offHigh', 'peakAge', 'firstShare', 'freshness',
   'turnover', 'buyerCount', 'holderRatio', 'concentration', 'meanBuy',
   'netBreadth', 'sellerShare', 'impulse', 'burst', 'largeBuys', 'creatorLeft',
-  ...HORIZONS.flatMap(h =>
-    ['move', 'new', 'out', 'flow', 'slots', 'big', 'tape', 'share']
-      .map(kind => kind + h)),
+  ...WINDOWS.flatMap(w =>
+    ['move', 'new', 'out', 'flow', 'slots', 'big', 'tape', 'share'].map(k => k + w)),
 ];
 
 export class Flow {
   constructor(event) {
     this.birth = event.slot;
     this.creator = event.creator;
-    this.q = 0;              // real quote reserves, in SOL
+    this.q = 0;
     this.peak = 0;
     this.peakAt = this.birth;
     this.volume = 0;
     this.sold = 0;
     this.buys = 0;
-    this.n = 0;              // trades seen
-    this.active = 0;         // slots with at least one trade
-    this.whales = 0;         // buys of at least 1 SOL
-    this.owners = 0;         // wallets holding a meaningful balance
-    this.squares = 0;        // sum of squared balances, for concentration
-    this.total = 0;          // summed wallet balances
+    this.n = 0;
+    this.active = 0;
+    this.whales = 0;
+    this.owners = 0;
+    this.squares = 0;
+    this.total = 0;
     this.buyers = new Set();
     this.sellers = new Set();
     this.wallets = new Map();
     this.snapshots = [];
     this.slot = -1;
+    this.gap = 0;
+    this.before = 0;
+    this.burst = 0;
     this.initial = 0;
-    this.first = 0;          // volume from first-time buyers
+    this.first = 0;
+    this.available = 0;
   }
 
   trade(event) {
@@ -45,10 +47,9 @@ export class Flow {
       this.gap = this.slot < 0 ? 0 : event.slot - this.slot;
       this.before = this.q;
       this.slot = event.slot;
-      this.active++;
+      this.active += 1;
       this.burst = 0;
     }
-    const who = event.user;
     const value = Number(event.quote_amount) / 1e9;
     this.q = Number(event.real_quote_reserves) / 1e9;
     this.available = Number(event.real_quote_reserves);
@@ -57,27 +58,27 @@ export class Flow {
       this.peak = this.q;
       this.peakAt = this.slot;
     }
-    this.n++;
-    this.burst++;
+    this.n += 1;
+    this.burst += 1;
     this.volume += value;
     if (event.is_buy) {
-      this.buys++;
-      if (!this.buyers.has(who)) this.first += value;
-      this.buyers.add(who);
-      if (value >= 1) this.whales++;
+      this.buys += 1;
+      if (!this.buyers.has(event.user)) this.first += value;
+      this.buyers.add(event.user);
+      if (value >= 1) this.whales += 1;
     } else {
       this.sold += value;
-      this.sellers.add(who);
+      this.sellers.add(event.user);
     }
-    // Track balances for concentration; rounding must never drive a
-    // holding negative.
+    // Track token-balance concentration; clamp at zero so rounding in
+    // the replay can never create a negative holding.
     const amount = Number(event.token_amount) / 1e12;
-    const prev = this.wallets.get(who) || 0;
+    const prev = this.wallets.get(event.user) || 0;
     const next = Math.max(0, prev + (event.is_buy ? amount : -amount));
     this.squares += next * next - prev * prev;
     this.total += next - prev;
     this.owners += Number(next > 0.001) - Number(prev > 0.001);
-    this.wallets.set(who, next);
+    this.wallets.set(event.user, next);
   }
 
   sample() {
@@ -105,25 +106,21 @@ export class Flow {
       this.whales / (this.buys || 1),
       (this.wallets.get(this.creator) || 0) / (this.total + 1),
     ];
-
-    // Differences against the snapshot at each look-back horizon. The
-    // tape is walked from newest to oldest, so one cursor serves all
-    // three horizons, and stale snapshots are dropped afterwards.
     const tape = this.snapshots;
     let i = tape.length - 1;
-    for (const h of HORIZONS) {
-      while (i >= 0 && tape[i].slot > slot - h) i--;
-      const then = tape[i] || BLANK;
-      const turnover = this.volume - then.volume;
+    for (const w of WINDOWS) {
+      while (i >= 0 && tape[i].slot > slot - w) i -= 1;
+      const old = tape[i] || ZERO;
+      const turnover = this.volume - old.volume;
       row.push(
-        (q - then.q) / (30 + then.q),
-        buyerCount - then.buyers,
-        this.sold - then.sold,
+        (q - old.q) / (30 + old.q),
+        buyerCount - old.buyers,
+        this.sold - old.sold,
         turnover,
-        this.active - then.active,
-        this.whales - then.whales,
-        this.n - then.n,
-        (q - then.q) / (turnover + 0.05),
+        this.active - old.active,
+        this.whales - old.whales,
+        this.n - old.n,
+        (q - old.q) / (turnover + 0.05),
       );
     }
     if (i > 0) tape.splice(0, i);

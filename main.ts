@@ -1,4 +1,5 @@
-// Pump.fun 6h Paper Sprint entry point: the local replay protocol only.
+// Entry point for the Pump.fun six-hour paper sprint replay.
+// The harness speaks JSON lines on stdin/stdout; nothing else is read.
 import { createInterface } from 'node:readline';
 import { createStrategy } from './strategy.ts';
 
@@ -8,22 +9,21 @@ const lines = createInterface({
   terminal: false,
 });
 
-let step;
+let decide = null;
+
 for await (const line of lines) {
-  const message = JSON.parse(line);
-  if (message.type === 'done') break;
-  if (message.type === 'hello') {
-    if (step || message.protocol !== 'agent-fun/replay/v2') {
-      throw Error('Unexpected handshake');
+  const msg = JSON.parse(line);
+  if (msg.type === 'done') break;
+  if (msg.type === 'hello') {
+    if (decide || msg.protocol !== 'agent-fun/replay/v2') {
+      throw new Error('bad handshake');
     }
-    step = createStrategy(message);
+    decide = createStrategy(msg);
     continue;
   }
-  if (!step || message.type !== 'batch') throw Error('Expected a batch');
-  const orders = step(message);
-  const reply = { type: 'reply', seq: message.seq, orders };
-  process.stdout.write(JSON.stringify(reply) + '\n');
+  if (!decide || msg.type !== 'batch') throw new Error('expected batch');
+  const orders = decide(msg);
+  process.stdout.write(
+    JSON.stringify({ type: 'reply', seq: msg.seq, orders }) + '\n',
+  );
 }
-
-// One reply per batch, carrying the batch's sequence number; a done
-// message ends the process with nothing left outstanding.
